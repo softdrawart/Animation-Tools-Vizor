@@ -1,4 +1,5 @@
 import bpy, re
+from .utils import get_action_groups, get_all_fcurves
 
 def get_armatures(self, context):
     return [(obj.name, obj.name, "") for obj in bpy.data.objects if obj.type == 'ARMATURE'] or [("", "No Armatures", "")]
@@ -50,26 +51,32 @@ class ReplaceFCurveDataPathOperator(bpy.types.Operator):
 
         action = obj.animation_data.action
         #search and replace group and fcurve data_path
-        
-        for group in action.groups:
-            if find_text == group.name:
-                group.name = replace_text
-            if rename_mirror:
-                if mirror_find == group.name:
-                    group.name =  mirror_replace
+
+        groups = get_action_groups(action)
+
+        if groups:
+            for group in groups:
+                if find_text == group.name:
+                    group.name = replace_text
+                if rename_mirror:
+                    if mirror_find == group.name:
+                        group.name =  mirror_replace
+                        print(f"replaced {mirror_find} --> {mirror_replace}")
 
         pattern = re.compile(r'pose\.bones\["(.*?)"\]')
-        for fcurve in action.fcurves:
-            path = fcurve.data_path
-            bone_name = pattern.search(path).group(1)
+        action_fcurves = get_all_fcurves(action)
+        if action_fcurves:
+            for fcurve in action_fcurves:
+                path = fcurve.data_path
+                bone_name = pattern.search(path).group(1)
 
-            if find_text == bone_name:
-                fcurve.data_path = fcurve.data_path.replace(find_text, replace_text)
-                print(f"replaced {find_text} --> {replace_text}")
-            elif rename_mirror:
-                if mirror_find == bone_name:
-                    fcurve.data_path = fcurve.data_path.replace(mirror_find, mirror_replace)
-                    print(f"replaced {mirror_find} --> {mirror_replace}")
+                if find_text == bone_name:
+                    fcurve.data_path = fcurve.data_path.replace(find_text, replace_text)
+                    print(f"replaced {find_text} --> {replace_text}")
+                elif rename_mirror:
+                    if mirror_find == bone_name:
+                        fcurve.data_path = fcurve.data_path.replace(mirror_find, mirror_replace)
+                        print(f"replaced {mirror_find} --> {mirror_replace}")
     def execute(self, context):
         if self.rename_all and context.scene.selected_armature:
             #rename all

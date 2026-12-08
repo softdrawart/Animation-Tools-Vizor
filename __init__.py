@@ -15,6 +15,7 @@ module_names = (
             "tools.animation.utils",
             "tools.animation.animation_tab",
             "tools.animation.bake_action",
+            "tools.animation.path_analizer",
             "tools.animation.blender_add_on_bone_primitive_placer",
             "tools.animation.clean_curves_markers",
             "tools.animation.mask_selected_geometry",

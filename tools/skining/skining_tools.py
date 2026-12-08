@@ -1,14 +1,3 @@
-bl_info = {
-    "name": "Proximity Weight Transfer",
-    "author": "AI Assistant",
-    "version": (1, 2),
-    "blender": (4, 0, 0),
-    "location": "View3D > Sidebar > Skinning",
-    "description": "Transfers vertex weights from source objects, nearby vertices, or connected neighbors (Maya-style hammer).",
-    "warning": "",
-    "doc_url": "",
-    "category": "Mesh",
-}
 
 import bpy
 import bmesh
@@ -187,6 +176,46 @@ class MESH_OT_hammer_vertex_weights(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class MESH_OT_select_armature_weight_paint(bpy.types.Operator):
+    """Select the mesh and its armature, then enter Weight Paint mode"""
+    bl_idname = "mesh.select_armature_weight_paint"
+    bl_label = "Select Armature & Weight Paint"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        mesh = context.active_object
+        return mesh is not None and mesh.type == 'MESH' and mesh.find_armature() is not None
+
+    def execute(self, context):
+        mesh = context.active_object
+        armature = mesh.find_armature()
+
+        if mesh.mode != 'OBJECT':
+            result = bpy.ops.object.mode_set(mode='OBJECT')
+            if 'CANCELLED' in result:
+                self.report({'ERROR'}, "Could not switch to Object mode.")
+                return {'CANCELLED'}
+
+        for obj in context.selected_objects:
+            obj.select_set(False)
+
+        armature.select_set(True)
+        mesh.select_set(True)
+        context.view_layer.objects.active = mesh
+
+        result = bpy.ops.object.mode_set(mode='WEIGHT_PAINT')
+        if 'CANCELLED' in result:
+            self.report({'ERROR'}, "Could not enter Weight Paint mode.")
+            return {'CANCELLED'}
+
+        def_collection = armature.data.collections.get("DEF")
+        if def_collection is not None:
+            def_collection.is_solo = True
+
+        return {'FINISHED'}
+
+
 class VIEW3D_PT_proximity_weight_panel(bpy.types.Panel):
     """Creates a dedicated UI Sidebar panel for managing the transfer tools"""
     bl_label = "Proximity Weight Transfer"
@@ -212,10 +241,14 @@ class VIEW3D_PT_proximity_weight_panel(bpy.types.Panel):
         col_hammer.label(text="Topology Tools:")
         col_hammer.operator("mesh.hammer_vertex_weights", icon='BRUSH_DATA')
 
+        layout.separator()
+        layout.operator("mesh.select_armature_weight_paint", icon='MOD_ARMATURE')
+
 
 classes = (
     MESH_OT_proximity_weight_transfer,
     MESH_OT_hammer_vertex_weights,
+    MESH_OT_select_armature_weight_paint,
     VIEW3D_PT_proximity_weight_panel,
 )
 

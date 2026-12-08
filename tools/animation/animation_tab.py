@@ -88,6 +88,9 @@ class VIZOR_ANIMATION_PT_VIZOR(bpy.types.Panel):
         row.operator(COPY_SHAPE_KEYS_OT_VIZOR.bl_idname, text="Copy Shape Keys")
         
         row = box.row()
+        row.operator(ADD_SHAPEKEY_FROM_SELECTED_MESH_OT_VIZOR.bl_idname, text="add shapekey from selected mesh")
+        
+        row = box.row()
         row.operator(FIND_CONCAVE_POLY_OT_VIZOR.bl_idname, text="Find Concave")
         row.operator(CLEAN_UP_SCENE_OT_VIZOR.bl_idname, text="Clean Scene")
         
@@ -717,6 +720,85 @@ class COPY_SHAPE_KEYS_OT_VIZOR(bpy.types.Operator):
             # Disable soloing if it was enabled
             if dest.show_only_shape_key:
                 dest.show_only_shape_key = False
+
+        return {'FINISHED'}
+
+
+class ADD_SHAPEKEY_FROM_SELECTED_MESH_OT_VIZOR(bpy.types.Operator):
+    bl_idname = "animation.add_shapekey_from_selected_mesh"
+    bl_label = "add shapekey from selected mesh"
+    bl_description = "Create a shape key on the active mesh from the other selected mesh"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        selected = context.selected_objects
+        return (
+            context.mode == 'OBJECT'
+            and len(selected) == 2
+            and context.active_object in selected
+            and all(obj.type == 'MESH' for obj in selected)
+        )
+
+    @staticmethod
+    def topology_signature(mesh):
+        edges = frozenset(
+            tuple(sorted(edge.vertices))
+            for edge in mesh.edges
+        )
+        faces = []
+        for polygon in mesh.polygons:
+            vertices = tuple(polygon.vertices)
+            reverse_vertices = tuple(reversed(vertices))
+            rotations = [
+                sequence[index:] + sequence[:index]
+                for sequence in (vertices, reverse_vertices)
+                for index in range(len(sequence))
+            ]
+            faces.append(min(rotations))
+        return len(mesh.vertices), edges, tuple(sorted(faces))
+
+    def execute(self, context):
+        active = context.active_object
+        selected_meshes = context.selected_objects
+        if (
+            context.mode != 'OBJECT'
+            or len(selected_meshes) != 2
+            or active not in selected_meshes
+            or any(obj.type != 'MESH' for obj in selected_meshes)
+        ):
+            self.report({'WARNING'}, "Select exactly two mesh objects with one active")
+            return {'CANCELLED'}
+
+        source = next(obj for obj in selected_meshes if obj != active)
+        if active.data == source.data:
+            self.report({'WARNING'}, "The selected objects share mesh data")
+            return {'CANCELLED'}
+
+        if self.topology_signature(active.data) != self.topology_signature(source.data):
+            self.report({'WARNING'}, "The selected meshes must have matching topology and vertex order")
+            return {'CANCELLED'}
+
+        try:
+            world_to_active = active.matrix_world.inverted()
+        except ValueError:
+            self.report({'WARNING'}, "The active mesh has a non-invertible world transform")
+            return {'CANCELLED'}
+
+        if not active.data.shape_keys:
+            active.shape_key_add(name="Basis", from_mix=False)
+
+        existing_names = {key.name for key in active.data.shape_keys.key_blocks}
+        suffix = 1
+        shape_key_name = f"{source.name}_{suffix:02d}"
+        while shape_key_name in existing_names:
+            suffix += 1
+            shape_key_name = f"{source.name}_{suffix:02d}"
+
+        shape_key = active.shape_key_add(name=shape_key_name, from_mix=False)
+        source_to_active = world_to_active @ source.matrix_world
+        for index, vertex in enumerate(source.data.vertices):
+            shape_key.data[index].co = source_to_active @ vertex.co
 
         return {'FINISHED'}
 
@@ -1756,6 +1838,7 @@ classes = (
             OFFSET_KEYFRAMES_OT_VIZOR,
             CLEAR_VGROUPS_OT_VIZOR,
             COPY_SHAPE_KEYS_OT_VIZOR,
+            ADD_SHAPEKEY_FROM_SELECTED_MESH_OT_VIZOR,
             CLEAR_EMMPTY_WEIGHTS_OT_VIZOR,
             COLLECT_WGTS_OT_VIZOR,
             APPLY_ARMATURE_OT_VIZOR,
