@@ -15,45 +15,6 @@ class VIZOR_ANIMATION_PT_VIZOR(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-        
-        # --- RIGGING & BONES ---
-        layout.label(text="Rigging & Bones", icon='BONE_DATA')
-        box = layout.box()
-        
-        row = box.row()
-        row.operator("animation.select_bones_by_type", text="Select Def").bone_type = 'DEF'
-        row.operator("animation.select_bones_by_type", text="Select Ctrl").bone_type = 'CTRL'
-        
-        row = box.row()
-        row.operator(COPY_BONES_POSITION_OT_VIZOR.bl_idname, text="Copy Position")
-        row.operator(ALIGN_TO_WORLD_AXIS_OT_VIZOR.bl_idname, text="Align Axis")
-
-        row = box.row()
-        row.operator(CONNECT_BONES_TO_MESH_OT_VIZOR.bl_idname, text="Connect to Mesh")
-        row.operator(COLLECT_WGTS_OT_VIZOR.bl_idname, text="Collect WGTs")
-
-        # --- SKINNING & WEIGHTS ---
-        layout.label(text="Skinning & Weights", icon='MOD_ARMATURE')
-        box = layout.box()
-        
-        row = box.row()
-        row.operator(CLEAR_VGROUPS_OT_VIZOR.bl_idname, text="Clear All VGs")
-        row.operator(MESH_RemoveNonDeformVGroups_OT_VIZOR.bl_idname, text="Rm Non-Def VGs")
-        
-        row = box.row()
-        row.operator(CLEAR_EMMPTY_WEIGHTS_OT_VIZOR.bl_idname, text="Clear Empty")
-        row.operator(MIRROR_WEIGHTS_OT_VIZOR.bl_idname, text="Mirror Weights")
-
-        row = box.row()
-        row.operator(TRANSFER_WEIGHTS_TO_LATTICE_OT_VIZOR.bl_idname, text="Mesh \u2192 Lattice")
-        row.operator(SELECT_VGROUP_BONES_OT_VIZOR.bl_idname, text="Sel VG Bones")
-
-        row = box.row()
-        row.operator(APPLY_ARMATURE_OT_VIZOR.bl_idname, text="Apply Armature")
-        row.operator(OBJECT_OT_surface_deform_setup.bl_idname, text="Surf Deform")
-        
-        row = box.row()
-        row.operator(MOVE_ARMATURE_UP_OT_VIZOR.bl_idname, text="Move Armature Up")
 
         # --- ANIMATION & NLA ---
         layout.label(text="Animation & NLA", icon='ACTION')
@@ -62,6 +23,13 @@ class VIZOR_ANIMATION_PT_VIZOR(bpy.types.Panel):
         row = box.row()
         row.operator(ANIM_OT_clean_bone_channels_VIZOR.bl_idname, text="Clean Channels")
         row.operator(CLEAR_MISSING_CHANNELS_OT_VIZOR.bl_idname, text="Missing Chans")
+
+        row = box.row()
+        row.operator_menu_enum(
+            CLAMP_FCURVE_HANDLES_OT_VIZOR.bl_idname,
+            "scope",
+            text="Auto-Clamp Handles",
+        )
         
         row = box.row()
         row.operator(OFFSET_KEYFRAMES_OT_VIZOR.bl_idname, text="Offset Keys")
@@ -76,7 +44,6 @@ class VIZOR_ANIMATION_PT_VIZOR(bpy.types.Panel):
         row.operator(NLA_SetPreviewRangeToStrips_OT_VIZOR.bl_idname, text="Set Preview")
         
         row = box.row()
-        row.operator(RESET_STRETCH_OT_VIZOR.bl_idname, text="Reset Stretch")
         row.operator(ResetIKStretch_OT_VIZOR.bl_idname, text="Reset NLA IK")
 
         # --- UTILITY & CLEANUP ---
@@ -97,6 +64,10 @@ class VIZOR_ANIMATION_PT_VIZOR(bpy.types.Panel):
         row = box.row()
         row.operator(REMOVE_CORRUPTED_PACKED_FILES_OT_VIZOR.bl_idname, text="Rm Bad Images")
         row.operator(IMAGE_downscale_all_OT_VIZOR.bl_idname, text="Downscale Imgs")
+
+        row = box.row()
+        row.operator(ANIM_OT_space_keys_evenly.bl_idname, text="Space Keys Evenly")
+        
         
         
         
@@ -386,28 +357,155 @@ class ANIM_OT_clean_bone_channels_VIZOR(bpy.types.Operator):
         self.report({'INFO'}, f"Cleaned {initial_count - len(fcurves)} non-transform channels.")
         return {'FINISHED'}
 
-class RESET_STRETCH_OT_VIZOR(bpy.types.Operator):
-    bl_idname = "animation.reset_stretch"
-    bl_label = "Reset Stretch Parameter of all selected bones"
-    bl_description = "Reset Stretch Parameter of all selected bones"
+
+HANDLE_STEEPNESS_FACTOR = 3.0
+
+
+def _handle_slope_exceeds_segment(keyframe, neighbor, handle):
+    frame_delta = neighbor.co.x - keyframe.co.x
+    if frame_delta == 0:
+        return False
+
+    handle_frame_delta = handle.x - keyframe.co.x
+    handle_value_delta = handle.y - keyframe.co.y
+    if handle_frame_delta == 0:
+        return handle_value_delta != 0
+
+    handle_slope = handle_value_delta / handle_frame_delta
+    segment_slope = (neighbor.co.y - keyframe.co.y) / frame_delta
+    return abs(handle_slope) > HANDLE_STEEPNESS_FACTOR * abs(segment_slope)
+
+
+class CLAMP_FCURVE_HANDLES_OT_VIZOR(bpy.types.Operator):
+    """Auto-clamp handles over three times steeper than their adjacent segment"""
+    bl_idname = "animation.clamp_fcurve_handles"
+    bl_label = "Auto-Clamp F-Curve Handles"
     bl_options = {'REGISTER', 'UNDO'}
+
+    scope: bpy.props.EnumProperty(
+        name="Affect",
+        description="Choose which F-Curve keys to update",
+        items=(
+            ('ALL', "All Action Keys", "Check handles in every F-Curve of the active Action"),
+            ('SELECTED_KEYS', "Selected Keys", "Check handles on selected keys in the active Action"),
+            ('SELECTED_BONES', "Selected Bones", "Check handles on keys of selected pose bones"),
+        ),
+        default='ALL',
+    )
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'POSE' and context.active_object and context.active_object.type == 'ARMATURE' and context.selected_pose_bones
-    
+        obj = context.active_object
+        return bool(obj and obj.animation_data and obj.animation_data.action)
+
     def execute(self, context):
-        bones = context.selected_pose_bones
-        if bones and context.object.mode == 'POSE':
-            for b in context.selected_pose_bones:
-                for c in b.constraints:
-                    if c.name == "Stretch To" or c.name == "Stretch To.001" or c.name == "Stretch To.002" or c.name == "Растяжение" or c.name == "Растяжение.001" or c.name == "Растяжение.002":
-                        c.rest_length = 0
-                        print(f"reset pose bone: {b.name} constraint: {c.name}")
+        obj = context.active_object
+        action = obj.animation_data.action
+        all_fcurves = get_all_fcurves(action)
+
+        if self.scope == 'ALL':
+            curves_and_keys = [
+                (fcurve, list(range(len(fcurve.keyframe_points))))
+                for fcurve in all_fcurves
+            ]
+        elif self.scope == 'SELECTED_KEYS':
+            curves_and_keys = [
+                (
+                    fcurve,
+                    [
+                        index
+                        for index, keyframe in enumerate(fcurve.keyframe_points)
+                        if keyframe.select_control_point
+                        or keyframe.select_left_handle
+                        or keyframe.select_right_handle
+                    ],
+                )
+                for fcurve in all_fcurves
+            ]
+            curves_and_keys = [
+                (fcurve, indices)
+                for fcurve, indices in curves_and_keys
+                if indices
+            ]
         else:
-            print("Please select pose bones!")
+            selected_bones = context.selected_pose_bones
+            if obj.type != 'ARMATURE' or not selected_bones:
+                self.report({'WARNING'}, "Select pose bones on an active armature")
+                return {'CANCELLED'}
+
+            bone_paths = [bone.path_from_id() for bone in selected_bones]
+            curves_and_keys = [
+                (fcurve, list(range(len(fcurve.keyframe_points))))
+                for fcurve in all_fcurves
+                if any(fcurve.data_path.startswith(path) for path in bone_paths)
+            ]
+
+        key_count = sum(len(indices) for _, indices in curves_and_keys)
+        if key_count == 0:
+            self.report({'WARNING'}, "No keyframes found for the selected scope")
             return {'CANCELLED'}
+
+        changed_count = 0
+        steep_handle_count = 0
+        for fcurve, key_indices in curves_and_keys:
+            points = fcurve.keyframe_points
+            indexed_keyframes = [
+                (index, points[index])
+                for index in key_indices
+            ]
+            handles_to_clamp = []
+            for index, keyframe in indexed_keyframes:
+                left_is_steep = (
+                    index > 0
+                    and _handle_slope_exceeds_segment(
+                        keyframe, points[index - 1], keyframe.handle_left
+                    )
+                )
+                right_is_steep = (
+                    index + 1 < len(points)
+                    and _handle_slope_exceeds_segment(
+                        keyframe, points[index + 1], keyframe.handle_right
+                    )
+                )
+                steep_handle_count += left_is_steep + right_is_steep
+                handles_to_clamp.append(
+                    (keyframe, left_is_steep, right_is_steep)
+                )
+
+            changed_curve = False
+            for keyframe, left_is_steep, right_is_steep in handles_to_clamp:
+                changed_keyframe = False
+                if left_is_steep and keyframe.handle_left_type != 'AUTO_CLAMPED':
+                    keyframe.handle_left_type = 'AUTO_CLAMPED'
+                    changed_keyframe = True
+                if right_is_steep and keyframe.handle_right_type != 'AUTO_CLAMPED':
+                    keyframe.handle_right_type = 'AUTO_CLAMPED'
+                    changed_keyframe = True
+                if changed_keyframe:
+                    changed_count += 1
+                    changed_curve = True
+
+            if changed_curve:
+                fcurve.update()
+
+        if changed_count:
+            self.report(
+                {'INFO'},
+                f"Auto-clamped {changed_count} of {key_count} keyframes.",
+            )
+        elif steep_handle_count:
+            self.report({'INFO'}, "All steep handles already use Auto Clamped.")
+        else:
+            self.report(
+                {'INFO'},
+                f"No scoped handles exceeded the {HANDLE_STEEPNESS_FACTOR:g}x "
+                "adjacent-segment slope threshold.",
+            )
+
         return {'FINISHED'}
+
+
+
 
 class RESET_TRANSFORM_OT_VIZOR(bpy.types.Operator):
     bl_idname = "animation.reset_transforms"
@@ -462,54 +560,7 @@ class RESET_TRANSFORM_OT_VIZOR(bpy.types.Operator):
             
         return {'FINISHED'}
 
-class CLEAR_VGROUPS_OT_VIZOR(bpy.types.Operator):
-    bl_idname = "animation.clear_vertex_groups"
-    bl_label = "remove all vertex groups"
-    bl_description = "remove all vertex groups"
-    bl_options = {'REGISTER', 'UNDO'}
 
-    @classmethod
-    def poll(cls, context):
-        return bool(context.selected_objects)
-    
-    def execute(self, context):
-        objects = context.selected_objects
-        if objects:
-            for obj in objects:
-                obj.vertex_groups.clear()
-                print(f"removed all vertex groups for object: {obj.name}")
-            return {'FINISHED'}
-        else:
-            print("No objects selected!")
-            return {'CANCELLED'}
-
-class MOVE_ARMATURE_UP_OT_VIZOR(bpy.types.Operator):
-    bl_idname = "animation.move_armature_up"
-    bl_label = "move armature modifier up the stack"
-    bl_description = "move armature modifier up the stack"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(cls, context):
-        return bool(context.selected_editable_objects)
-    
-    def execute(self, context):
-        objects = context.selected_editable_objects
-        if objects:
-            for obj in objects:
-                bpy.ops.object.select_all(action='DESELECT')
-                obj.select_set(True)
-                bpy.context.view_layer.objects.active = obj
-                
-                for arm_mod in [m.name for m in obj.modifiers if 'armature' in m.name.lower() or 'арматура' in m.name.lower()]:
-                    bpy.ops.object.modifier_move_to_index(modifier=arm_mod, index=0)
-                    #for mod in reversed(obj.modifiers):
-                    #    while obj.modifiers.find(arm_mod) != 0:
-                    #        bpy.ops.object.modifier_move_up({'object': obj}, modifier=arm_mod)
-                    print(f"moved Armature modifier: {arm_mod} up for object: {obj.name}")
-            return {'FINISHED'}
-        else:
-            return {'CANCELLED'}
 
 class SELECT_VGROUP_BONES_OT_VIZOR(bpy.types.Operator):
     bl_idname = "animation.select_vgroup_bones"
@@ -565,89 +616,7 @@ class SELECT_VGROUP_BONES_OT_VIZOR(bpy.types.Operator):
             print('plse select a mesh and armature')
             return {'CANCELLED'}
 
-class SELECT_BONES_BY_TYPE_OT_VIZOR(bpy.types.Operator):
-    bl_idname = "animation.select_bones_by_type"
-    bl_label = "Select Bones By Type"
-    bl_description = "Select bones based on naming prefix or properties"
-    bl_options = {'REGISTER', 'UNDO'}
-    
-    bone_type: bpy.props.EnumProperty(
-        items=[('DEF', "Deform", ""), ('CTRL', "Control", "")]
-    )
 
-    @classmethod
-    def poll(cls, context):
-        return context.active_object and context.active_object.type == 'ARMATURE'
-    
-    def execute(self, context):
-        armature = context.active_object
-        
-        # Deselect all pose bones first safely
-        bpy.ops.object.mode_set(mode='POSE')
-        bpy.ops.pose.select_all(action='DESELECT')
-        bpy.ops.object.mode_set(mode='OBJECT')
-        
-        count = 0
-        for bone in armature.pose.bones:
-            if self.bone_type == 'DEF':
-                if 'def' in bone.name.lower() or bone.bone.use_deform:
-                    bone.select = True
-                    count += 1
-            elif self.bone_type == 'CTRL':
-                if 'ctrl' in bone.name.lower() or bone.custom_shape:
-                    bone.select = True
-                    count += 1
-
-        self.report({'INFO'}, f"Selected {count} {self.bone_type} bones.")
-        return {'FINISHED'}
-
-class COPY_BONES_POSITION_OT_VIZOR(bpy.types.Operator):
-    bl_idname = "animation.copy_bones_position"
-    bl_label = "copy bone position from selected to active"
-    bl_description = "copy bone position from selected to active"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(cls, context):
-        return (len(context.selected_objects) == 2 and 
-                all(obj.type == 'ARMATURE' for obj in context.selected_objects) and 
-                context.active_object in context.selected_objects)
-    
-    def execute(self, context):
-        # Get the selected armature
-        selected_objects = context.selected_objects
-        selected_armature = None
-        active_armature = context.active_object
-        
-        if (len(context.selected_objects) == 2):
-            if (selected_objects[0].type == 'ARMATURE' and selected_objects[1].type == 'ARMATURE'):
-                if(selected_objects[0] != active_armature):
-                    selected_armature = selected_objects[0]
-                else:
-                    selected_armature = selected_objects[1]
-            else:
-                print('plese select armature objects!')
-                return {'CANCELLED'}
-        else:
-            print('plese select only two armatures')
-            return {'CANCELLED'}
-        
-        # Enter edit mode for the active armature
-        bpy.ops.object.mode_set(mode='EDIT')
-
-        # Iterate over each bone in the selected armature
-        for selected_bone in selected_armature.data.bones:
-            # Find the corresponding bone in the active armature
-            active_bone = active_armature.data.edit_bones.get(selected_bone.name)
-
-            # If the bone exists in both armatures, copy the head and tail positions
-            if active_bone:
-                active_bone.head = selected_bone.head_local
-                active_bone.tail = selected_bone.tail_local
-
-        # Exit edit mode
-        bpy.ops.object.mode_set(mode='OBJECT')
-        return {'FINISHED'}
 
 class COPY_SHAPE_KEYS_OT_VIZOR(bpy.types.Operator):
     bl_idname = "animation.copy_shape_keys"
@@ -939,80 +908,6 @@ class MIRROR_WEIGHTS_OT_VIZOR(bpy.types.Operator):
             
         return {'FINISHED'}
 
-class ALIGN_TO_WORLD_AXIS_OT_VIZOR(bpy.types.Operator):
-    """Aligns the active edit bone to a specified world axis, keeping its head in place"""
-    bl_idname = "armature.align_bone_to_world_axis"
-    bl_label = "Align Bone to World Axis"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    axis: bpy.props.EnumProperty(
-        name="Axis",
-        description="World axis to align the bone with",
-        items=[
-            ('X_POSITIVE', "X+", "Align along the positive World X-axis"),
-            ('X_NEGATIVE', "X-", "Align along the negative World X-axis"),
-            ('Y_POSITIVE', "Y+", "Align along the positive World Y-axis"),
-            ('Y_NEGATIVE', "Y-", "Align along the negative World Y-axis"),
-            ('Z_POSITIVE', "Z+", "Align along the positive World Z-axis"),
-            ('Z_NEGATIVE', "Z-", "Align along the negative World Z-axis"),
-        ],
-        default='Y_POSITIVE',
-    )
-
-    @classmethod
-    def poll(cls, context):
-        """Checks if the operator can run in the current context."""
-        return (
-            context.object is not None and
-            context.object.type == 'ARMATURE' and
-            context.mode == 'EDIT_ARMATURE' and
-            context.active_bone is not None
-        )
-
-    def execute(self, context):
-        """The main logic of the operator."""
-        # 1. Map the enum property to a corresponding world vector
-        axis_map = {
-            'X_POSITIVE': Vector((1, 0, 0)),
-            'X_NEGATIVE': Vector((-1, 0, 0)),
-            'Y_POSITIVE': Vector((0, 1, 0)),
-            'Y_NEGATIVE': Vector((0, -1, 0)),
-            'Z_POSITIVE': Vector((0, 0, 1)),
-            'Z_NEGATIVE': Vector((0, 0, -1)),
-        }
-        target_vector = axis_map[self.axis]
-
-        # 2. Get necessary data from the context
-        armature_obj = context.object
-        edit_bone = context.active_bone
-
-        # 3. Store the bone's original length
-        bone_length = edit_bone.length
-        if bone_length < 1e-6: # Check for near-zero length
-            self.report({'WARNING'}, "Cannot align a bone with zero length.")
-            return {'CANCELLED'}
-
-        # 4. Get the armature's world matrix to handle transformations
-        armature_matrix = armature_obj.matrix_world
-        armature_matrix_inverted = armature_matrix.inverted()
-
-        # 5. Calculate the new tail position
-        # Note: Edit bone head/tail are in the armature's local space.
-        
-        # Convert bone head from local to world space
-        head_world = armature_matrix @ edit_bone.head
-        
-        # Calculate the new tail position in world space by adding the
-        # directed vector (multiplied by length) to the world head position.
-        tail_world_new = head_world + (target_vector * bone_length)
-        
-        # Convert the new world tail position back to the armature's local space
-        tail_local_new = armature_matrix_inverted @ tail_world_new
-        
-        # 6. Assign the new tail position to the bone
-        edit_bone.tail = tail_local_new
-
-        return {'FINISHED'}
 
 class REMOVE_CORRUPTED_PACKED_FILES_OT_VIZOR(bpy.types.Operator):
     bl_idname = "animation.remove_corrupted_packed_files_vizor"
@@ -1148,103 +1043,7 @@ class COPY_NLA_OT_VIZOR(bpy.types.Operator):
             self.copy_nla_tracks(target, source_rig)
         return {'FINISHED'}
 
-class COLLECT_WGTS_OT_VIZOR(bpy.types.Operator):
-    bl_idname = "rig.collect_wgts"
-    bl_label = "collect all wgts in one collection"
-    bl_description = "collect all wgts in one collection"
-    bl_options = {'REGISTER', 'UNDO'}
 
-    @classmethod
-    def poll(self, context):
-        return bpy.context.selected_objects and bpy.context.selected_objects[0].type == 'ARMATURE'
-
-    def execute(self, context):
-        armature = bpy.context.active_object
-
-        # Ensure the selected object is an armature
-        if not armature or armature.type != 'ARMATURE':
-            print("Please select an armature.")
-            return {'CANCELLED'}
-
-        # Get the collections the armature belongs to
-        armature_collections = armature.users_collection
-
-        if not armature_collections:
-            print(f"Armature '{armature.name}' is not inside any collection.")
-            return {'CANCELLED'}
-
-        # Create a new collection for custom shapes
-        collection_name = f"wgt-{armature.name}"
-        custom_shapes_collection = bpy.data.collections.get(collection_name)
-
-        if not custom_shapes_collection:
-            custom_shapes_collection = bpy.data.collections.new(collection_name)
-
-        # Link the new collection to the first collection the armature is in
-        parent_collection = armature_collections[0]  # Use the first collection found
-        parent_collection.children.link(custom_shapes_collection)
-
-        # Store unique custom shape objects
-        custom_shapes = set()
-
-        for bone in armature.pose.bones:
-            if bone.custom_shape:
-                custom_shapes.add(bone.custom_shape)
-
-        # Move custom shape objects to the new collection
-        for shape in custom_shapes:
-            for col in shape.users_collection:
-                col.objects.unlink(shape)  # Unlink from previous collections
-            custom_shapes_collection.objects.link(shape)  # Move to new collection
-
-        print(f"Collected {len(custom_shapes)} custom shapes into '{collection_name}' under '{parent_collection.name}'.")
-        return {'FINISHED'}
-class APPLY_ARMATURE_OT_VIZOR(bpy.types.Operator):
-    bl_idname = "skin.apply_armature_mod"
-    bl_label = "apply all armature modifiers"
-    bl_description = "apply all armature modifiers"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(self, context):
-        return bpy.context.selected_objects and bpy.context.selected_objects[0].type == 'MESH'
-
-    def execute(self, context):
-        selected_objects = bpy.context.selected_objects
-        problem_objects = []
-
-        for obj in selected_objects:
-            if obj.type == 'MESH':  # Only process meshes
-                armature_modifiers = [mod for mod in obj.modifiers if mod.type == 'ARMATURE']
-
-                if not armature_modifiers:
-                    continue  # Skip if no Armature modifier found
-
-                # Ensure object is in Object Mode before applying modifiers
-                if obj.mode != 'OBJECT':
-                    bpy.ops.object.mode_set(mode='OBJECT')
-
-                bpy.context.view_layer.objects.active = obj  # Set active object
-
-                for mod in armature_modifiers:
-                    # Check if the object has shape keys (prevents applying modifier)
-                    if obj.data.shape_keys:
-                        problem_objects.append((obj.name, "Has shape keys"))
-                        continue
-
-                    try:
-                        bpy.ops.object.modifier_apply(modifier=mod.name)
-                        print(f"✅ Applied '{mod.name}' on '{obj.name}'.")
-                    except RuntimeError:
-                        problem_objects.append((obj.name, "Unknown error"))
-
-        # Print objects where the modifier couldn't be applied
-        if problem_objects:
-            print("\n⚠️ The following objects had issues applying Armature modifiers:")
-            for obj_name, reason in problem_objects:
-                print(f" - {obj_name}: {reason}")
-                return {'CANCELLED'}
-        return {'FINISHED'}
 
 class FIND_CONCAVE_POLY_OT_VIZOR(bpy.types.Operator):
     bl_idname = "modeling.find_convcave"
@@ -1343,231 +1142,8 @@ class SCALE_ANIMATION_OT_VIZOR(bpy.types.Operator):
                     keyframe_point.handle_right.y *= self.scale_factor
         return {'FINISHED'}
 
-class CONNECT_BONES_TO_MESH_OT_VIZOR(bpy.types.Operator):
-    bl_idname = "rigging.connect_bones_to_mesh"
-    bl_label = "connect bones to mesh"
-    bl_description= "connects bones to mesh via empties"
-    bl_options = {'REGISTER', 'UNDO'}
 
-    @classmethod
-    def poll(self, context):
-        return len(context.selected_objects) == 2 and context.active_object and context.active_object.type == 'ARMATURE' and 'MESH' in [obj.type for obj in context.selected_objects if obj != context.active_object]
 
-    def get_selected_bone_names(self, arm_obj):
-        return [b.name for b in arm_obj.data.bones if b.select]
-
-    def get_mesh_object(self):
-        for obj in bpy.context.selected_objects:
-            if obj.type == 'MESH':
-                return obj
-        return None
-
-    def find_closest_verts(self, mesh_obj, target_location, count=3):
-        depsgraph = bpy.context.evaluated_depsgraph_get()
-        eval_obj = mesh_obj.evaluated_get(depsgraph)
-        eval_mesh = eval_obj.to_mesh()
-        eval_verts = eval_mesh.vertices
-        world_matrix = mesh_obj.matrix_world
-
-        # Compare original indices, but use evaluated positions
-        distances = [
-            (i, (world_matrix @ eval_verts[i].co - target_location).length_squared)
-            for i in range(len(mesh_obj.data.vertices))  # important: range from ORIGINAL mesh
-        ]
-
-        eval_obj.to_mesh_clear()
-        closest = sorted(distances, key=lambda x: x[1])[:count]
-        return [i for i, _ in closest]
-
-    def parent_to_mesh(self, mesh_obj, empty, vertex_indices):
-        """Parent the empty to the mesh using the 3 given vertex indices."""
-        # Deselect all and prepare selection
-        bpy.ops.object.select_all(action='DESELECT')
-        mesh_obj.select_set(True)
-        bpy.context.view_layer.objects.active = mesh_obj
-        empty.select_set(True)
-
-        # Ensure we're in OBJECT mode
-        bpy.ops.object.mode_set(mode='OBJECT')
-
-        # Clear previous selection on the mesh vertices
-        for v in mesh_obj.data.vertices:
-            v.select = False
-
-        # Select the 3 target vertices
-        for idx in vertex_indices:
-            mesh_obj.data.vertices[idx].select = True
-
-        # Perform vertex triangle parenting
-        bpy.ops.object.parent_set(type='VERTEX_TRI')
-
-    def execute(self, context):
-        arm_obj = bpy.context.active_object
-        if not arm_obj or arm_obj.type != 'ARMATURE':
-            print("Active object must be an armature.")
-            return {'CANCELED'}
-
-        mesh_obj = self.get_mesh_object()
-        if not mesh_obj:
-            print("Select a mesh object along with the armature.")
-            return {'CANCELED'}
-
-        selected_bones = self.get_selected_bone_names(arm_obj)
-        if not selected_bones:
-            print("No bones selected.")
-            return {'CANCELED'}
-
-        for bone_name in selected_bones:
-            bone = arm_obj.data.bones[bone_name]
-            pose_bone = arm_obj.pose.bones[bone_name]
-            bone_world_matrix = arm_obj.matrix_world @ bone.matrix_local
-
-            # Create empty aligned to bone
-            empty = bpy.data.objects.new(f"Empty_{bone_name}", None)
-            bpy.context.collection.objects.link(empty)
-            empty.matrix_world = bone_world_matrix
-
-            # Add constraints to make bone follow the empty
-            con_loc = pose_bone.constraints.new('COPY_LOCATION')
-            con_loc.target = empty
-            con_rot = pose_bone.constraints.new('COPY_ROTATION')
-            con_rot.target = empty
-
-            # Find 3 closest vertices in the mesh
-            closest_verts = self.find_closest_verts(mesh_obj, empty.location, 3)
-            if len(closest_verts) < 3:
-                print(f"Not enough vertices found for bone {bone_name}")
-                continue
-
-            # Parent the empty to those 3 vertices
-            self.parent_to_mesh(mesh_obj, empty, closest_verts)
-
-        print("Done: Empties created, bones constrained, and empties vertex-triangle parented.")
-        return {'FINISHED'}
-
-class OBJECT_OT_surface_deform_setup(bpy.types.Operator):
-    """Add/Update Surface Deform modifier and bind"""
-    bl_idname = "object.surface_deform_setup"
-    bl_label = "Setup Surface Deform"
-    bl_options = {'REGISTER', 'UNDO'}
-        
-    @classmethod
-    def poll(cls, context):
-        return context.active_object and context.active_object.type == 'MESH' and len(context.selected_objects) >= 2
-
-    def execute(self, context):
-        active = context.active_object
-        selected = context.selected_objects
-
-        # Require at least two objects: target and deform mesh
-        if len(selected) < 2 or active.type != 'MESH':
-            self.report({'ERROR'}, "Select a mesh target and another object to deform.")
-            return {'CANCELLED'}
-
-        # Target = active object, Deforming object = first other mesh in selection
-        target_obj = active
-        deform_objs = (obj for obj in selected if obj != active and obj.type == 'MESH')
-        for deform_obj in deform_objs:
-            if not deform_obj:
-                self.report({'ERROR'}, "No deform mesh found in selection.")
-                return {'CANCELLED'}
-
-            # Find or create Surface Deform modifier
-            sdef_mod = None
-            for mod in deform_obj.modifiers:
-                if mod.type == 'SURFACE_DEFORM':
-                    sdef_mod = mod
-                    break
-
-            if not sdef_mod:
-                sdef_mod = deform_obj.modifiers.new(name="SurfaceDeform", type='SURFACE_DEFORM')
-
-            # Move modifier to top of stack
-            while deform_obj.modifiers[0] != sdef_mod:
-                bpy.context.view_layer.objects.active = deform_obj
-                bpy.ops.object.modifier_move_up(modifier=sdef_mod.name)
-
-            # Set target object
-            sdef_mod.target = target_obj
-
-            # Make sure deform_obj is active for binding
-            bpy.context.view_layer.objects.active = deform_obj
-
-            # Bind or Rebind
-            if not sdef_mod.is_bound:
-                bpy.ops.object.surfacedeform_bind(modifier=sdef_mod.name)
-            else:
-                bpy.ops.object.surfacedeform_bind(modifier=sdef_mod.name)
-                bpy.ops.object.surfacedeform_bind(modifier=sdef_mod.name)
-
-        self.report({'INFO'}, f"Surface Deform set up on {deform_obj.name} with target {target_obj.name}")
-        return {'FINISHED'}
-
-class TRANSFER_WEIGHTS_TO_LATTICE_OT_VIZOR(bpy.types.Operator):
-    bl_idname = "rigging.mesh_to_lattice_weights_transfer"
-    bl_label = "transfer mesh weights to lattice"
-    bl_description= "transfer weights from mesh to lattice"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(self, context):
-        return len(context.selected_objects) == 2 and context.active_object and context.active_object.type == 'LATTICE' and 'MESH' in [obj.type for obj in context.selected_objects if obj != context.active_object]
-    
-    def transfer_vertex_group_weights_to_lattice(self, lattice_obj, mesh_obj):
-        depsgraph = bpy.context.evaluated_depsgraph_get()
-        mesh_eval = mesh_obj.evaluated_get(depsgraph)
-        mesh_data = mesh_eval.to_mesh()
-
-        # Step 1: Copy vertex groups from mesh to lattice
-        lattice_obj.vertex_groups.clear()
-        for vg in mesh_obj.vertex_groups:
-            lattice_obj.vertex_groups.new(name=vg.name)
-
-        # Step 2: Build KDTree for mesh vertices (in world space)
-        size = len(mesh_data.vertices)
-        kd = kdtree.KDTree(size)
-
-        vertex_co_world = []
-        for i, v in enumerate(mesh_data.vertices):
-            co_world = mesh_obj.matrix_world @ v.co
-            vertex_co_world.append((v, co_world))
-            kd.insert(co_world, i)
-
-        kd.balance()
-
-        # Step 3: Transfer weights
-        for i, point in enumerate(lattice_obj.data.points):
-            point_world = lattice_obj.matrix_world @ point.co
-            _, index, _ = kd.find(point_world)
-            closest_vertex, _ = vertex_co_world[index]
-
-            for vg_elem in closest_vertex.groups:
-                mesh_vg_name = mesh_obj.vertex_groups[vg_elem.group].name
-                lattice_vg = lattice_obj.vertex_groups.get(mesh_vg_name)
-                if lattice_vg:
-                    lattice_vg.add([i], vg_elem.weight, 'REPLACE')
-
-        # Clean up
-        mesh_eval.to_mesh_clear()
-        print("✅ Vertex group weights transferred to lattice (optimized).")
-
-    def execute(self, context):
-        # --- Usage ---
-        lattice = None
-        mesh = None
-
-        for obj in bpy.context.selected_objects:
-            if obj.type == 'LATTICE':
-                lattice = obj
-            elif obj.type == 'MESH':
-                mesh = obj
-
-        if lattice and mesh:
-            self.transfer_vertex_group_weights_to_lattice(lattice, mesh)
-            return {'FINISHED'}
-        else:
-            print("⚠️ Select one mesh and one lattice.")
-            return {'CANCELLED'}
 
 class CLEAN_UP_SCENE_OT_VIZOR(bpy.types.Operator):
     bl_idname = "post.clean_up_scene"
@@ -1765,98 +1341,176 @@ class POSE_OT_MaintainVolumeAnimation_OR_VIZOR(bpy.types.Operator):
 
         self.report({'INFO'}, "Volume maintained for selected bones.")
         return {'FINISHED'}
+def _fcurves_from_action(action, slot=None):
+    """Return F-Curves for both Blender <= 4.3 (action.fcurves) and 4.4+/5.0+ (slotted actions)."""
+    if action is None:
+        return []
 
-class MESH_RemoveNonDeformVGroups_OT_VIZOR(bpy.types.Operator):
-    """Remove all vertex groups not associated with a deforming bone in the armature(s)"""
-    bl_idname = "mesh.remove_non_deform_vgroups"
-    bl_label = "Remove Non-Deform Vertex Groups"
+    # Legacy API (Blender 3.x - 4.3)
+    if hasattr(action, "fcurves"):
+        return list(action.fcurves)
+
+    # Slotted Actions API (Blender 4.4+ / 5.0+)
+    if slot is not None:
+        from bpy_extras import anim_utils
+        channelbag = anim_utils.action_get_channelbag_for_slot(action, slot)
+        return list(channelbag.fcurves) if channelbag else []
+
+    fcurves = []
+    for layer in getattr(action, "layers", ()):
+        for strip in getattr(layer, "strips", ()):
+            for channelbag in getattr(strip, "channelbags", ()):
+                fcurves.extend(channelbag.fcurves)
+    return fcurves
+
+
+def _fcurves_from_anim_data(anim_data):
+    if not anim_data or not anim_data.action:
+        return []
+    slot = getattr(anim_data, "action_slot", None)
+    return _fcurves_from_action(anim_data.action, slot)
+
+
+def _get_target_fcurves(context):
+    """Collect editable F-Curves from the Graph Editor or Dope Sheet."""
+    # Works directly in the Graph Editor
+    editable = getattr(context, "editable_fcurves", None)
+    if editable:
+        return [fc for fc in editable if not fc.lock]
+
+    # Fallback for Dope Sheet
+    fcurves = []
+    seen = set()
+
+    def add_curves(curves):
+        for fc in curves:
+            if not fc.lock and fc not in seen:
+                seen.add(fc)
+                fcurves.append(fc)
+
+    space = context.space_data
+    if space and space.type == 'DOPESHEET_EDITOR':
+        if space.mode == 'ACTION' and space.action:
+            add_curves(_fcurves_from_action(space.action))
+            return fcurves
+
+        only_selected = getattr(space.dopesheet, "show_only_selected", False)
+        objects = context.selected_objects if only_selected else context.scene.objects
+    else:
+        objects = context.selected_objects
+
+    for obj in objects:
+        add_curves(_fcurves_from_anim_data(obj.animation_data))
+        if obj.data:
+            add_curves(_fcurves_from_anim_data(getattr(obj.data, "animation_data", None)))
+            shape_keys = getattr(obj.data, "shape_keys", None)
+            if shape_keys:
+                add_curves(_fcurves_from_anim_data(shape_keys.animation_data))
+
+    return fcurves
+
+
+class ANIM_OT_space_keys_evenly(bpy.types.Operator):
+    """Arrange selected keyframes evenly across their time range"""
+    bl_idname = "anim.space_keys_evenly"
+    bl_label = "Space Keys Evenly"
     bl_options = {'REGISTER', 'UNDO'}
 
-    @classmethod
-    def poll(cls, context):
-        if not context.selected_objects:
-            return False
-        
-        # Check if at least one selected mesh has an armature modifier
-        for obj in context.selected_objects:
-            if obj.type == 'MESH':
-                if any(m.type == 'ARMATURE' and m.object for m in obj.modifiers):
-                    return True
-        return False
+    def _calc_auto_spacing(self, context):
+        for fc in _get_target_fcurves(context):
+            selected = [kp for kp in fc.keyframe_points if kp.select_control_point]
+            if len(selected) >= 2:
+                selected.sort(key=lambda kp: kp.co.x)
+                time_range = selected[-1].co.x - selected[0].co.x
+                if time_range > 0.0:
+                    divisor = (len(selected) - 1) if self.keep_last_frame else len(selected)
+                    return time_range / divisor
+        return 1.0
+
+    def _on_keep_last_frame_update(self, context):
+        self.spacing = self._calc_auto_spacing(context)
+
+    spacing: bpy.props.FloatProperty(
+        name="Spacing",
+        description="Frame distance between consecutive keyframes",
+        default=1.0,
+        min=0.001,
+        soft_max=100.0,
+    )
+    keep_last_frame: bpy.props.BoolProperty(
+        name="Keep Last Frame",
+        description="Divide by (key count - 1) so the last key stays in place instead of dividing by key count",
+        default=True,
+    )
+    snap_to_int: bpy.props.BoolProperty(
+        name="Snap to Whole Frames",
+        description="Round resulting keyframe positions to the nearest integer frame",
+        default=True,
+    )
+
+    def invoke(self, context, event):
+        # Compute the default spacing once from the current selection
+        self.spacing = self._calc_auto_spacing(context)
+        return self.execute(context)
 
     def execute(self, context):
-        # Filter selection to meshes only
-        selected_meshes = [obj for obj in context.selected_objects if obj.type == 'MESH']
-        
-        total_removed_count = 0
-        processed_objects_count = 0
+        fcurves = _get_target_fcurves(context)
+        modified_curves = 0
 
-        for obj in selected_meshes:
-            # 1. Find all armature modifiers for THIS specific object
-            arm_modifiers = [m for m in obj.modifiers if m.type == 'ARMATURE' and m.object]
-            
-            # Skip this object if it has no armatures assigned
-            if not arm_modifiers:
+        for fc in fcurves:
+            selected = [kp for kp in fc.keyframe_points if kp.select_control_point]
+            if len(selected) < 2:
                 continue
-                
-            # 2. Build a set of all valid deform bone names from all attached armatures
-            deform_bone_names = set()
-            for mod in arm_modifiers:
-                arm_obj = mod.object
-                for bone in arm_obj.data.bones:
-                    if bone.use_deform:
-                        deform_bone_names.add(bone.name)
 
-            # 3. Identify vertex groups on this mesh that are NOT in the deform set
-            vgroups_to_remove = [vg for vg in obj.vertex_groups if vg.name not in deform_bone_names]
+            selected.sort(key=lambda kp: kp.co.x)
+            start_frame = selected[0].co.x
 
-            # 4. Remove the groups
-            if vgroups_to_remove:
-                processed_objects_count += 1
-                for vg in vgroups_to_remove:
-                    obj.vertex_groups.remove(vg)
-                    total_removed_count += 1
-            
-        # Final report
-        self.report(
-            {'INFO'}, 
-            f"Processed {processed_objects_count} objects. Removed {total_removed_count} vertex groups."
-        )
-        
+            for i, kp in enumerate(selected):
+                if i == 0:
+                    continue
+                new_x = start_frame + self.spacing * i
+                if self.snap_to_int:
+                    new_x = round(new_x)
+
+                # Shift Bezier handles by the same offset so curve shapes don't distort
+                delta_x = new_x - kp.co.x
+                kp.co.x = new_x
+                kp.handle_left.x += delta_x
+                kp.handle_right.x += delta_x
+
+            fc.update()
+            modified_curves += 1
+
+        if modified_curves == 0:
+            self.report({'WARNING'}, "Select at least 2 keyframes on an unlocked F-Curve.")
+            return {'CANCELLED'}
+
+        self.report({'INFO'}, f"Spaced keys by {self.spacing:.2f} frames on {modified_curves} F-Curve(s).")
         return {'FINISHED'}
 
+
 classes = (
-            RESET_STRETCH_OT_VIZOR,
             REMOVE_CORRUPTED_PACKED_FILES_OT_VIZOR,
             RESET_TRANSFORM_OT_VIZOR,
-            MOVE_ARMATURE_UP_OT_VIZOR,
-            SELECT_BONES_BY_TYPE_OT_VIZOR,
             SELECT_VGROUP_BONES_OT_VIZOR,
-            COPY_BONES_POSITION_OT_VIZOR,
             CLEAR_MISSING_CHANNELS_OT_VIZOR,
             MIRROR_WEIGHTS_OT_VIZOR,
             OFFSET_KEYFRAMES_OT_VIZOR,
-            CLEAR_VGROUPS_OT_VIZOR,
             COPY_SHAPE_KEYS_OT_VIZOR,
             ADD_SHAPEKEY_FROM_SELECTED_MESH_OT_VIZOR,
             CLEAR_EMMPTY_WEIGHTS_OT_VIZOR,
-            COLLECT_WGTS_OT_VIZOR,
-            APPLY_ARMATURE_OT_VIZOR,
             FIND_CONCAVE_POLY_OT_VIZOR,
             COPY_NLA_OT_VIZOR,
             SCALE_ANIMATION_OT_VIZOR,
-            CONNECT_BONES_TO_MESH_OT_VIZOR,
-            TRANSFER_WEIGHTS_TO_LATTICE_OT_VIZOR,
-            OBJECT_OT_surface_deform_setup,
             CLEAN_UP_SCENE_OT_VIZOR,
-            ALIGN_TO_WORLD_AXIS_OT_VIZOR,
             ANIM_OT_clean_bone_channels_VIZOR,
+            CLAMP_FCURVE_HANDLES_OT_VIZOR,
             ResetIKStretch_OT_VIZOR,
             POSE_OT_MaintainVolumeAnimation_OR_VIZOR,
             POSE_SwapAnimationChannels_OT_VIZOR,
             IMAGE_downscale_all_OT_VIZOR,
             NLA_SetPreviewRangeToStrips_OT_VIZOR,
-            MESH_RemoveNonDeformVGroups_OT_VIZOR,
+            ANIM_OT_space_keys_evenly,
             VIZOR_ANIMATION_PT_VIZOR,
         )
         

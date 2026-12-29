@@ -23,6 +23,7 @@ class ANIM_OT_MirrorLoopComplex(bpy.types.Operator):
         loop_end_f = end_f + 1            # Frame 16
         
         offset = context.window_manager.mirror_anim_offset
+        mode = context.window_manager.mirror_anim_mode
         selected_bones = context.selected_pose_bones
         original_frame = scene.frame_current
 
@@ -61,14 +62,24 @@ class ANIM_OT_MirrorLoopComplex(bpy.types.Operator):
                         'right': kp.handle_right_type
                     }
 
-            # If no keys, skip
-            if not source_keyframes: continue
+            # Keep the existing behavior for the default mode, while the other
+            # modes only copy source keys inside the current loop range.
+            if mode == 'REMOVE_ALL_REPLACE':
+                source_frames_to_copy = source_keyframes
+            else:
+                source_frames_to_copy = {
+                    frame for frame in source_keyframes
+                    if start_f <= frame <= end_f
+                }
+
+            if not source_keyframes and mode != 'REPLACE':
+                continue
 
             # 3. SAMPLE POSES (Original keys + Boundary Frames)
             # Find the source frame that will become the Target's Frame 16
             src_for_loopend = start_f + ((-offset) % duration)
             
-            required_samples = source_keyframes.copy()
+            required_samples = source_frames_to_copy.copy()
             required_samples.add(src_for_loopend)
             required_samples.add(start_f) # Ensure we have the start too
 
@@ -93,15 +104,22 @@ class ANIM_OT_MirrorLoopComplex(bpy.types.Operator):
                 scale = source.scale.copy()
                 MirroredPoses[sf] = {'loc': loc, 'rot_q': rot_q, 'rot_e': rot_e, 'scale': scale}
 
-            # 4. CLEAR TARGET (Use utils to safely remove F-Curves across Blender versions)
+            # 4. Prepare target animation for the selected mode.
             target_fcurves = [fc for fc in utils.get_all_fcurves(action) if fc.data_path.startswith(target_prefix)]
-            for fc in target_fcurves:
-                utils.remove_fcurve(action, fc)
+            if mode == 'REMOVE_ALL_REPLACE':
+                for fc in target_fcurves:
+                    utils.remove_fcurve(action, fc)
+            elif mode == 'REPLACE':
+                for fc in target_fcurves:
+                    for kp in list(fc.keyframe_points):
+                        if start_f <= kp.co.x <= loop_end_f:
+                            fc.keyframe_points.remove(kp, fast=True)
+                    fc.update()
 
             # 5. BUILD AND WRAP TARGET KEYS
             # Step A: Process everything into a temporary map
             TargetMap = {}
-            for sf in source_keyframes:
+            for sf in source_frames_to_copy:
                 TargetMap[sf + offset] = MirroredPoses[sf]
             
             # Step B: Close the Loop (Calculate 16, then copy to 0)
@@ -109,12 +127,14 @@ class ANIM_OT_MirrorLoopComplex(bpy.types.Operator):
             TargetMap[start_f] = TargetMap[loop_end_f]
 
             # Step C: Apply to Timeline with Modulo Wrapping
+            generated_target_frames = set()
             for tf, pose in TargetMap.items():
                 final_tf = tf
                 # Wrap frames that fall outside the start_f -> loop_end_f range
                 if tf > loop_end_f or tf < start_f:
                     final_tf = start_f + ((tf - start_f) % duration)
                 
+                generated_target_frames.add(final_tf)
                 scene.frame_set(final_tf)
                 target.location = pose['loc']
                 if pose['rot_q']: target.rotation_quaternion = pose['rot_q']
@@ -133,12 +153,17 @@ class ANIM_OT_MirrorLoopComplex(bpy.types.Operator):
                 src_prop = prop.replace(target.name, source.name)
                 
                 # Add Cycles for infinite playback
-                mod = fc.modifiers.new('CYCLES')
-                mod.mode_before = 'REPEAT'
-                mod.mode_after = 'REPEAT'
+                cycles = next((mod for mod in fc.modifiers if mod.type == 'CYCLES'), None)
+                if cycles is None:
+                    cycles = fc.modifiers.new('CYCLES')
+                    cycles.mode_before = 'REPEAT'
+                    cycles.mode_after = 'REPEAT'
 
                 for kp in fc.keyframe_points:
                     tf = int(kp.co.x)
+                    if tf not in generated_target_frames:
+                        continue
+
                     # Trace back to original source frame to find handle type
                     sf_raw = tf - offset
                     sf_wrapped = start_f + ((sf_raw - start_f) % duration)
@@ -165,6 +190,7 @@ class VIEW3D_PT_MirrorAnimationPanel(bpy.types.Panel):
         col = layout.column(align=True)
         col.label(text=f"Loop Range: {scene.frame_start} to {scene.frame_end + 1}")
         col.prop(context.window_manager, "mirror_anim_offset", text="Frame Offset")
+        col.prop(context.window_manager, "mirror_anim_mode", text="Mode")
         col.operator("anim.mirror_loop_complex", text="Mirror & Shift (Wrap Logic)")
 classes = (
     ANIM_OT_MirrorLoopComplex,
@@ -175,6 +201,15 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.WindowManager.mirror_anim_offset = bpy.props.IntProperty(name="Offset", default=0)
+    bpy.types.WindowManager.mirror_anim_mode = bpy.props.EnumProperty(
+        name="Mode",
+        items=(
+            ('REPLACE', "Replace", "Replace target keys inside the loop range"),
+            ('ADD', "Add", "Add keys inside the loop range without deleting other target keys"),
+            ('REMOVE_ALL_REPLACE', "Remove All & Replace", "Remove all target animation before mirroring"),
+        ),
+        default='REMOVE_ALL_REPLACE',
+    )
 
 def unregister():
     for cls in reversed(classes):
@@ -182,6 +217,8 @@ def unregister():
             bpy.utils.unregister_class(cls)
     if hasattr(bpy.types.WindowManager, "mirror_anim_offset"):
         del bpy.types.WindowManager.mirror_anim_offset
+    if hasattr(bpy.types.WindowManager, "mirror_anim_mode"):
+        del bpy.types.WindowManager.mirror_anim_mode
 
 if __name__ == "__main__":
     register()

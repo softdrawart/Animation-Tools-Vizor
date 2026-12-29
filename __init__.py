@@ -23,6 +23,7 @@ module_names = (
             "tools.animation.animation_stagger",
             "tools.animation.update_cursor_location",
             "tools.animation.search_replace_fcurve_data",
+            "tools.animation.empty_motion_path",
             "tools.fbx.asset_action",
             "tools.render.render_gif",
             "tools.skining.bone_layers",
@@ -30,8 +31,11 @@ module_names = (
             "tools.animation.check_blend_version",
             "tools.skining.skining_tools",
             "tools.skining.other_tools",
+            "tools.skining.skinning_tab",
             "tools.rigging.bone_rename",
-            "tools.rigging.rigify_tools",)
+            "tools.rigging.rigify_tools",
+            "tools.rigging.realign_mesh",
+            "tools.rigging.rigging_tab",)
 
 is_reloading = 'bpy' in locals()
 modules = []
